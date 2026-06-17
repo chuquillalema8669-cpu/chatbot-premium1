@@ -1,0 +1,640 @@
+import React, { useState, useEffect, useRef } from 'react';
+import { initializeApp } from 'firebase/app';
+import { 
+  getAuth, 
+  signInWithCustomToken, 
+  signInAnonymously, 
+  onAuthStateChanged 
+} from 'firebase/auth';
+import { 
+  getFirestore, 
+  collection, 
+  doc, 
+  setDoc, 
+  addDoc, 
+  onSnapshot, 
+  deleteDoc,
+  serverTimestamp 
+} from 'firebase/firestore';
+import { 
+  MessageSquare, 
+  Plus, 
+  Send, 
+  Trash2, 
+  Bot, 
+  User, 
+  Sparkles, 
+  Volume2, 
+  Shield, 
+  AlertCircle, 
+  Menu, 
+  X,
+  ArrowRight,
+  Database
+} from 'lucide-react';
+
+// --- CONFIGURACIÓN DE FIREBASE (PROPORCIONADA POR EL ENTORNO) ---
+const firebaseConfig = JSON.parse(__firebase_config);
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-chatbot-app';
+const apiKey = ""; // La API Key se inyecta en el entorno de ejecución automáticamente.
+
+export default function App() {
+  // --- ESTADOS DE AUTENTICACIÓN Y CONFIGURACIÓN ---
+  const [user, setUser] = useState(null);
+  const [authError, setAuthError] = useState(null);
+
+  // --- ESTADOS DEL CHAT ---
+  const [sessions, setSessions] = useState([]);
+  const [messages, setMessages] = useState([]);
+  const [activeSessionId, setActiveSessionId] = useState(null);
+  const [inputText, setInputText] = useState('');
+  const [isGenerating, setIsGenerating] = useState(false);
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [errorMessage, setErrorMessage] = useState(null);
+
+  const messagesEndRef = useRef(null);
+
+  // --- REINTENTOS CON BACKOFF EXPONENCIAL PARA GEMINI ---
+  const callGeminiWithRetry = async (payload, retries = 5, delay = 1000) => {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`;
+    
+    for (let i = 0; i < retries; i++) {
+      try {
+        const response = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        
+        if (!response.ok) {
+          throw new Error(`Error en la llamada a la API: Código de estado ${response.status}`);
+        }
+        
+        return await response.json();
+      } catch (error) {
+        if (i === retries - 1) throw error;
+        // Espera de backoff exponencial: 1s, 2s, 4s, 8s, 16s...
+        await new Promise(resolve => setTimeout(resolve, delay * Math.pow(2, i)));
+      }
+    }
+  };
+
+  // --- PASO 1: AUTENTICACIÓN (REGLA 3) ---
+  useEffect(() => {
+    const initAuth = async () => {
+      try {
+        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+          await signInWithCustomToken(auth, __initial_auth_token);
+        } else {
+          await signInAnonymously(auth);
+        }
+      } catch (err) {
+        console.error("Error de autenticación:", err);
+        setAuthError("No se pudo iniciar sesión de forma segura. Intente recargar.");
+      }
+    };
+    
+    initAuth();
+    
+    const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
+      setUser(currentUser);
+    });
+    
+    return () => unsubscribe();
+  }, []);
+
+  // --- PASO 2: CARGAR DATOS DESDE FIRESTORE (REGLAS 1 Y 2) ---
+  useEffect(() => {
+    if (!user) return;
+
+    // Ruta estricta para datos públicos o privados de usuario (Regla 1)
+    const sessionsRef = collection(db, 'artifacts', appId, 'users', user.uid, 'sessions');
+    const messagesRef = collection(db, 'artifacts', appId, 'users', user.uid, 'messages');
+
+    // Escuchar sesiones de chat
+    const unsubscribeSessions = onSnapshot(sessionsRef, (snapshot) => {
+      const loadedSessions = snapshot.docs.map(doc => ({
+        id: doc.id,
+        ...doc.data()
+      }));
+      // Ordenar localmente por fecha de creación para evitar consultas compuestas (Regla 2)
+      const sortedSessions = loadedSessions.sort((a, b) => {
+        const timeA = a.createdAt?.seconds || 0;
+        const timeB = b.createdAt?.seconds || 0;
+        return timeB - timeA; // Descendente (más nuevos primero)
+      });
+      setSessions(sortedSessions);
+      
+      // Si no hay una sesión activa seleccionada pero hay existentes, seleccionar la primera
+      if (sortedSessions.length > 0 && !activeSessionId) {
+        setActiveSessionId(sortedSessions[0].id);
+      }
+    }, (error) => {
+      console.error("Error cargando sesiones:", error);
+      setErrorMessage("Error al conectar con la base de datos.");
+    });
+
+    // Escuchar todos los mensajes
+    const unsubscribeMessages = onSnapshot(messagesRef, (snapshot) => {
+      const loadedMessages = snapshot.docs.map(doc => ({
+        id: doc.id,
+        ...doc.data()
+      }));
+      setMessages(loadedMessages);
+    }, (error) => {
+      console.error("Error cargando mensajes:", error);
+      setErrorMessage("Error de sincronización de mensajes.");
+    });
+
+    return () => {
+      unsubscribeSessions();
+      unsubscribeMessages();
+    };
+  }, [user, activeSessionId]);
+
+  // Desplazar chat hacia abajo al recibir nuevos mensajes
+  useEffect(() => {
+    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [messages, isGenerating]);
+
+  // --- ACCIONES ---
+
+  // Crear una nueva sesión de chat
+  const handleCreateNewSession = async () => {
+    if (!user) return;
+    setErrorMessage(null);
+    try {
+      const sessionsRef = collection(db, 'artifacts', appId, 'users', user.uid, 'sessions');
+      const newSessionDoc = doc(sessionsRef);
+      await setDoc(newSessionDoc, {
+        title: `Conversación Nueva`,
+        createdAt: serverTimestamp()
+      });
+      setActiveSessionId(newSessionDoc.id);
+    } catch (error) {
+      console.error("Error al crear sesión:", error);
+      setErrorMessage("No se pudo iniciar una nueva sesión de chat.");
+    }
+  };
+
+  // Eliminar una sesión de chat y sus mensajes asociados
+  const handleDeleteSession = async (sessionId, e) => {
+    e.stopPropagation();
+    if (!user) return;
+    setErrorMessage(null);
+
+    try {
+      // Eliminar el documento de sesión
+      const sessionDocRef = doc(db, 'artifacts', appId, 'users', user.uid, 'sessions', sessionId);
+      await deleteDoc(sessionDocRef);
+
+      // Eliminar mensajes asociados
+      const sessionMessages = messages.filter(m => m.sessionId === sessionId);
+      for (const msg of sessionMessages) {
+        const msgDocRef = doc(db, 'artifacts', appId, 'users', user.uid, 'messages', msg.id);
+        await deleteDoc(msgDocRef);
+      }
+
+      if (activeSessionId === sessionId) {
+        setActiveSessionId(null);
+      }
+    } catch (error) {
+      console.error("Error eliminando chat:", error);
+      setErrorMessage("No se pudo eliminar la sesión correctamente.");
+    }
+  };
+
+  // Enviar un mensaje
+  const handleSendMessage = async (customText = null) => {
+    const textToSend = customText || inputText;
+    if (!textToSend.trim() || !user || isGenerating) return;
+
+    setInputText('');
+    setErrorMessage(null);
+    setIsGenerating(true);
+
+    let currentSessionId = activeSessionId;
+
+    try {
+      // Si no hay sesión activa, creamos una de forma automática
+      if (!currentSessionId) {
+        const sessionsRef = collection(db, 'artifacts', appId, 'users', user.uid, 'sessions');
+        const newSessionDoc = doc(sessionsRef);
+        currentSessionId = newSessionDoc.id;
+        await setDoc(newSessionDoc, {
+          title: textToSend.length > 25 ? `${textToSend.substring(0, 25)}...` : textToSend,
+          createdAt: serverTimestamp()
+        });
+        setActiveSessionId(currentSessionId);
+      } else {
+        // Si es el primer mensaje real, actualizamos el título de la sesión con la primera pregunta
+        const activeSessionObj = sessions.find(s => s.id === currentSessionId);
+        const currentSessionMessages = messages.filter(m => m.sessionId === currentSessionId);
+        if (activeSessionObj && currentSessionMessages.length === 0) {
+          const sessionDocRef = doc(db, 'artifacts', appId, 'users', user.uid, 'sessions', currentSessionId);
+          await setDoc(sessionDocRef, {
+            title: textToSend.length > 25 ? `${textToSend.substring(0, 25)}...` : textToSend,
+            createdAt: serverTimestamp()
+          }, { merge: true });
+        }
+      }
+
+      // Guardar el mensaje del usuario en la base de datos
+      const messagesRef = collection(db, 'artifacts', appId, 'users', user.uid, 'messages');
+      await addDoc(messagesRef, {
+        sessionId: currentSessionId,
+        role: 'user',
+        text: textToSend,
+        createdAt: new Date().toISOString() // Sincronizado para orden local consistente
+      });
+
+      // Obtener el historial filtrado de la sesión actual para enviarlo a Gemini
+      const activeMessages = messages
+        .filter(m => m.sessionId === currentSessionId)
+        .sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
+
+      // Mapear historial al formato de la API de Gemini
+      const apiHistory = activeMessages.map(m => ({
+        role: m.role === 'user' ? 'user' : 'model',
+        parts: [{ text: m.text }]
+      }));
+
+      // Añadir el mensaje actual que acaba de enviar el usuario
+      apiHistory.push({
+        role: 'user',
+        parts: [{ text: textToSend }]
+      });
+
+      // Preparar payload de Gemini con instrucciones de sistema
+      const payload = {
+        contents: apiHistory,
+        systemInstruction: {
+          parts: [{ 
+            text: "Eres un chatbot de Inteligencia Artificial sumamente elegante, rápido y amigable. Tu objetivo es ayudar al usuario de forma clara y moderna. Estructura tus respuestas utilizando viñetas y formato amigable si es necesario. Responde siempre en español de forma fluida." 
+          }]
+        }
+      };
+
+      // Realizar llamada a la API con reintentos
+      const result = await callGeminiWithRetry(payload);
+      const botResponseText = result.candidates?.[0]?.content?.parts?.[0]?.text || "No logré procesar una respuesta adecuada.";
+
+      // Guardar la respuesta del bot en Firestore
+      await addDoc(messagesRef, {
+        sessionId: currentSessionId,
+        role: 'model',
+        text: botResponseText,
+        createdAt: new Date().toISOString()
+      });
+
+    } catch (error) {
+      console.error("Error en el flujo del Chatbot:", error);
+      setErrorMessage("No se pudo obtener respuesta del chatbot. Revisa tu conexión.");
+    } finally {
+      setIsGenerating(false);
+    }
+  };
+
+  // Filtrar y ordenar los mensajes activos del chat seleccionado
+  const activeSessionMessages = messages
+    .filter(m => m.sessionId === activeSessionId)
+    .sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
+
+  // Sugerencias rápidas para el usuario
+  const suggestions = [
+    { title: "Generar ideas", desc: "Ideas de negocio disruptivas en el sector tecnológico.", prompt: "Dame 3 ideas de negocio innovadoras y tecnológicas para el 2026." },
+    { title: "Mejorar mi código", desc: "Explicar conceptos de React y Firestore de forma sencilla.", prompt: "Explícame de manera muy clara cómo funciona onSnapshot en Firestore para actualizaciones en tiempo real." },
+    { title: "Redactar un correo", desc: "Un email profesional y asertivo de seguimiento.", prompt: "Escribe un correo formal pero moderno para dar seguimiento a una propuesta enviada a un cliente." }
+  ];
+
+  return (
+    <div className="flex h-screen bg-slate-950 text-slate-100 font-sans overflow-hidden">
+      
+      {/* --- NOTIFICACIÓN DE ERROR --- */}
+      {errorMessage && (
+        <div className="fixed top-4 right-4 z-50 flex items-center gap-3 bg-rose-500/90 text-white px-4 py-3 rounded-xl shadow-lg backdrop-blur-sm border border-rose-400/20 max-w-sm animate-fade-in">
+          <AlertCircle className="w-5 h-5 flex-shrink-0" />
+          <p className="text-sm font-medium">{errorMessage}</p>
+          <button 
+            onClick={() => setErrorMessage(null)} 
+            className="ml-auto hover:bg-white/20 p-1 rounded-lg transition"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      {/* --- SIDEBAR --- */}
+      <div className={`
+        fixed inset-y-0 left-0 z-40 w-72 bg-slate-900 border-r border-slate-800 flex flex-col transition-transform duration-300 ease-in-out
+        ${sidebarOpen ? 'translate-x-0' : '-translate-x-full'}
+        md:relative md:translate-x-0
+      `}>
+        {/* Cabecera Sidebar */}
+        <div className="p-4 border-b border-slate-800 flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <div className="w-8 h-8 rounded-lg bg-gradient-to-tr from-indigo-500 to-emerald-400 flex items-center justify-center shadow-lg">
+              <Bot className="w-5 h-5 text-slate-950 stroke-[2.5]" />
+            </div>
+            <div>
+              <h1 className="font-semibold text-sm tracking-wide bg-gradient-to-r from-white via-slate-200 to-slate-400 bg-clip-text text-transparent">
+                NexusBot
+              </h1>
+              <span className="text-[10px] text-emerald-400 font-medium flex items-center gap-1">
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
+                Base de Datos Lista
+              </span>
+            </div>
+          </div>
+          <button 
+            onClick={() => setSidebarOpen(false)}
+            className="md:hidden p-1.5 rounded-lg hover:bg-slate-800 text-slate-400 hover:text-white"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        {/* Botón de nuevo chat */}
+        <div className="p-4">
+          <button
+            onClick={handleCreateNewSession}
+            className="w-full py-2.5 px-4 rounded-xl bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-500 hover:to-violet-500 text-white font-medium text-sm flex items-center justify-center gap-2 shadow-md shadow-indigo-900/20 transition duration-200 transform active:scale-98"
+          >
+            <Plus className="w-4 h-4" />
+            Nuevo Chat
+          </button>
+        </div>
+
+        {/* Lista de Chats (Historial) */}
+        <div className="flex-1 overflow-y-auto px-2 space-y-1">
+          <p className="px-3 text-[11px] font-semibold text-slate-500 uppercase tracking-wider mb-2">
+            Historial de chats
+          </p>
+
+          {sessions.length === 0 ? (
+            <div className="text-center py-8 text-slate-500 text-xs px-4">
+              No hay conversaciones activas. ¡Comienza una nueva!
+            </div>
+          ) : (
+            sessions.map((session) => {
+              const isActive = session.id === activeSessionId;
+              return (
+                <div
+                  key={session.id}
+                  onClick={() => {
+                    setActiveSessionId(session.id);
+                    setSidebarOpen(false); // Auto-cerrar en móvil al seleccionar
+                  }}
+                  className={`
+                    group relative flex items-center gap-3 px-3 py-2.5 rounded-xl cursor-pointer transition-all duration-150
+                    ${isActive 
+                      ? 'bg-slate-800 text-white shadow-sm border-l-2 border-indigo-500' 
+                      : 'text-slate-400 hover:bg-slate-850 hover:text-slate-200'
+                    }
+                  `}
+                >
+                  <MessageSquare className={`w-4 h-4 ${isActive ? 'text-indigo-400' : 'text-slate-500'}`} />
+                  <span className="text-xs font-medium truncate pr-8 flex-1">
+                    {session.title}
+                  </span>
+                  
+                  {/* Botón para borrar chat */}
+                  <button
+                    onClick={(e) => handleDeleteSession(session.id, e)}
+                    className="absolute right-2 opacity-0 group-hover:opacity-100 p-1 rounded hover:bg-slate-700/50 text-slate-500 hover:text-rose-400 transition-all duration-150"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              );
+            })
+          )}
+        </div>
+
+        {/* Footer Sidebar (Identidad de Usuario / Regla Multi-usuario de visualización de ID completo) */}
+        <div className="p-4 border-t border-slate-800 bg-slate-900/85">
+          {user ? (
+            <div className="space-y-2">
+              <div className="flex items-center gap-2">
+                <div className="w-7 h-7 rounded-full bg-slate-800 border border-slate-700 flex items-center justify-center">
+                  <User className="w-4 h-4 text-indigo-400" />
+                </div>
+                <div className="overflow-hidden">
+                  <p className="text-xs font-semibold text-slate-300">Sesión Activa</p>
+                  <p className="text-[10px] text-slate-500 font-mono truncate select-all" title="Click para copiar tu ID completo">
+                    UID: {user.uid}
+                  </p>
+                </div>
+              </div>
+              <div className="bg-slate-950/50 p-2 rounded-lg border border-slate-800/80 flex items-center gap-1.5 text-[10px] text-slate-400">
+                <Database className="w-3 h-3 text-emerald-400 flex-shrink-0" />
+                <span>Base de Datos Firestore Activa</span>
+              </div>
+            </div>
+          ) : (
+            <div className="flex items-center justify-center gap-2 text-xs text-slate-500">
+              <span className="w-2 h-2 rounded-full bg-amber-500 animate-ping"></span>
+              Autenticando usuario...
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* --- FONDO BLUR DE SOPORTE PARA SIDEBAR EN MÓVILES --- */}
+      {sidebarOpen && (
+        <div 
+          onClick={() => setSidebarOpen(false)}
+          className="fixed inset-0 z-30 bg-black/60 backdrop-blur-sm md:hidden"
+        ></div>
+      )}
+
+      {/* --- PANEL DE CHAT PRINCIPAL --- */}
+      <div className="flex-1 flex flex-col min-w-0 relative">
+        
+        {/* Cabecera del chat principal */}
+        <header className="h-16 border-b border-slate-800 bg-slate-950/80 backdrop-blur-md flex items-center justify-between px-4 z-20">
+          <div className="flex items-center gap-3">
+            <button
+              onClick={() => setSidebarOpen(!sidebarOpen)}
+              className="p-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-slate-400 hover:text-white transition md:hidden"
+            >
+              <Menu className="w-5 h-5" />
+            </button>
+            <div>
+              <h2 className="text-sm font-semibold flex items-center gap-1.5">
+                {activeSessionId ? (
+                  sessions.find(s => s.id === activeSessionId)?.title || "Chat"
+                ) : (
+                  "Nuevo Chat"
+                )}
+                <Sparkles className="w-4 h-4 text-indigo-400" />
+              </h2>
+              <p className="text-[10px] text-slate-500">Asistente Nexus v2.5 con almacenamiento en la nube</p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <div className="px-2.5 py-1 rounded-full bg-indigo-500/10 border border-indigo-500/20 text-indigo-300 text-[10px] font-medium hidden sm:flex items-center gap-1">
+              <Shield className="w-3 h-3" />
+              Seguridad Encriptada
+            </div>
+          </div>
+        </header>
+
+        {/* Zona de visualización de mensajes */}
+        <div className="flex-1 overflow-y-auto px-4 py-6 space-y-6">
+          {activeSessionMessages.length === 0 ? (
+            /* ESTADO VACÍO CON BIENVENIDA Y SUGERENCIAS */
+            <div className="max-w-2xl mx-auto py-12 flex flex-col items-center justify-center">
+              <div className="w-16 h-16 rounded-2xl bg-gradient-to-tr from-indigo-500 to-purple-500 flex items-center justify-center shadow-xl shadow-indigo-500/10 mb-6 animate-pulse">
+                <Bot className="w-8 h-8 text-slate-950 stroke-[2.5]" />
+              </div>
+              <h3 className="text-2xl font-extrabold text-center mb-2 bg-gradient-to-r from-white via-slate-200 to-slate-400 bg-clip-text text-transparent">
+                ¿En qué puedo ayudarte hoy?
+              </h3>
+              <p className="text-sm text-slate-400 text-center mb-10 max-w-md">
+                Hola, soy tu asistente inteligente. Todo lo que conversemos quedará guardado automáticamente en tu base de datos de manera segura.
+              </p>
+
+              {/* Grid de Sugerencias */}
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-4 w-full">
+                {suggestions.map((s, index) => (
+                  <div
+                    key={index}
+                    onClick={() => handleSendMessage(s.prompt)}
+                    className="p-4 rounded-xl bg-slate-900/60 border border-slate-800/80 hover:border-indigo-500/40 hover:bg-slate-900 cursor-pointer transition-all duration-200 group flex flex-col justify-between"
+                  >
+                    <div>
+                      <h4 className="text-xs font-bold text-slate-200 group-hover:text-indigo-400 transition-colors mb-1">
+                        {s.title}
+                      </h4>
+                      <p className="text-[11px] text-slate-500 leading-relaxed mb-4">
+                        {s.desc}
+                      </p>
+                    </div>
+                    <span className="text-[10px] font-semibold text-indigo-400 flex items-center gap-1 mt-auto">
+                      Usar sugerencia
+                      <ArrowRight className="w-3 h-3 group-hover:translate-x-1 transition-transform" />
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ) : (
+            /* MENSAJES DEL CHAT */
+            <div className="max-w-3xl mx-auto space-y-6">
+              {activeSessionMessages.map((msg) => {
+                const isUser = msg.role === 'user';
+                return (
+                  <div
+                    key={msg.id}
+                    className={`flex gap-4 ${isUser ? 'justify-end' : 'justify-start'} animate-fade-in`}
+                  >
+                    {/* Avatar en el lado izquierdo si es modelo */}
+                    {!isUser && (
+                      <div className="w-9 h-9 rounded-xl bg-gradient-to-tr from-indigo-500 to-indigo-600 flex items-center justify-center shadow-md shadow-indigo-500/10 flex-shrink-0">
+                        <Bot className="w-5 h-5 text-slate-950 stroke-[2.5]" />
+                      </div>
+                    )}
+
+                    {/* Contenido del mensaje */}
+                    <div className={`
+                      max-w-[85%] rounded-2xl p-4 shadow-sm leading-relaxed text-sm
+                      ${isUser 
+                        ? 'bg-gradient-to-br from-indigo-600 to-violet-700 text-white rounded-tr-none border border-indigo-500/20' 
+                        : 'bg-slate-900/90 border border-slate-800 text-slate-100 rounded-tl-none'
+                      }
+                    `}>
+                      {/* Cabecera del mensaje */}
+                      <div className="flex items-center gap-2 mb-1.5">
+                        <span className="text-[10px] font-bold uppercase tracking-wider opacity-60">
+                          {isUser ? 'Tú' : 'NexusBot'}
+                        </span>
+                        <span className="text-[9px] opacity-40">
+                          {msg.createdAt ? new Date(msg.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : ''}
+                        </span>
+                      </div>
+                      
+                      {/* Texto del mensaje formateado en saltos de línea */}
+                      <div className="space-y-2 whitespace-pre-wrap break-words">
+                        {msg.text}
+                      </div>
+                    </div>
+
+                    {/* Avatar en el lado derecho si es usuario */}
+                    {isUser && (
+                      <div className="w-9 h-9 rounded-xl bg-slate-800 border border-slate-700 flex items-center justify-center flex-shrink-0">
+                        <User className="w-5 h-5 text-indigo-400" />
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+
+              {/* Indicador de que el bot está respondiendo */}
+              {isGenerating && (
+                <div className="flex gap-4 justify-start animate-pulse">
+                  <div className="w-9 h-9 rounded-xl bg-gradient-to-tr from-indigo-500 to-indigo-600 flex items-center justify-center flex-shrink-0">
+                    <Bot className="w-5 h-5 text-slate-950 stroke-[2.5]" />
+                  </div>
+                  <div className="bg-slate-900 border border-slate-800 rounded-2xl rounded-tl-none p-4 max-w-[85%] flex items-center gap-1.5">
+                    <span className="w-2 h-2 rounded-full bg-indigo-500 animate-bounce" style={{ animationDelay: '0ms' }}></span>
+                    <span className="w-2 h-2 rounded-full bg-indigo-500 animate-bounce" style={{ animationDelay: '150ms' }}></span>
+                    <span className="w-2 h-2 rounded-full bg-indigo-500 animate-bounce" style={{ animationDelay: '300ms' }}></span>
+                  </div>
+                </div>
+              )}
+
+              <div ref={messagesEndRef} />
+            </div>
+          )}
+        </div>
+
+        {/* Barra de Entrada / Entrada de Mensajes */}
+        <footer className="p-4 border-t border-slate-800/80 bg-slate-950/90 backdrop-blur-md">
+          <div className="max-w-3xl mx-auto">
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                handleSendMessage();
+              }}
+              className="relative flex items-center"
+            >
+              <input
+                type="text"
+                value={inputText}
+                onChange={(e) => setInputText(e.target.value)}
+                placeholder="Escribe un mensaje..."
+                disabled={isGenerating}
+                className="w-full bg-slate-900 border border-slate-800 hover:border-slate-700 focus:border-indigo-500/80 focus:ring-1 focus:ring-indigo-500/20 text-slate-100 rounded-xl py-3.5 pl-4 pr-14 outline-none text-sm transition duration-200 placeholder-slate-500 disabled:opacity-50"
+              />
+              
+              <button
+                type="submit"
+                disabled={!inputText.trim() || isGenerating}
+                className={`
+                  absolute right-2 p-2.5 rounded-lg text-slate-950 transition duration-200 flex items-center justify-center
+                  ${inputText.trim() && !isGenerating
+                    ? 'bg-indigo-400 hover:bg-indigo-300 transform active:scale-95 cursor-pointer'
+                    : 'bg-slate-800 text-slate-600 cursor-not-allowed'
+                  }
+                `}
+              >
+                <Send className="w-4 h-4 stroke-[2.5]" />
+              </button>
+            </form>
+            <div className="text-center mt-2">
+              <span className="text-[10px] text-slate-500">
+                Los mensajes son guardados en la nube usando Firebase Firestore.
+              </span>
+            </div>
+          </div>
+        </footer>
+
+      </div>
+    </div>
+  );
+}
